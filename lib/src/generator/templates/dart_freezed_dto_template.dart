@@ -95,6 +95,8 @@ $variantClasses$base64ConverterClass''';
   // presence-tracking Optional<T> on their value fields — the client
   // mass-assignment boundary. See [resolvePartialUpdateClasses].
   final wrapOptional = !isUnion && partialUpdateClasses.contains(className);
+  final carriesPresence =
+      wrapOptional && dataClass.parameters.any(_isWrappableOptionalField);
   final optionalImport = wrapOptional
       ? _optionalImportDirective(customMetadataImportPath)
       : '';
@@ -120,11 +122,11 @@ $dartCoreImports$customMetadataImport$optionalImport${dartImports(imports: _filt
 part '${dataClass.name.toSnake}.freezed.dart';
 part '${dataClass.name.toSnake}.g.dart';
 
-${descriptionComment(dataClass.description)}@Freezed(${[if (discriminator != null) "unionKey: '${discriminator.propertyName}'", if (discriminator != null && fallbackUnion != null && fallbackUnion.isNotEmpty) "fallbackUnion: '$fallbackUnion'"].join(', ')})
+${descriptionComment(dataClass.description)}@Freezed(${[if (discriminator != null) "unionKey: '${discriminator.propertyName}'", if (discriminator != null && fallbackUnion != null && fallbackUnion.isNotEmpty) "fallbackUnion: '$fallbackUnion'", if (carriesPresence) _ownToJsonOption].join(', ')})
 ${_classModifier(isUnion: isUnion)}class $className with _\$$className {
-${_factories(dataClass, className, includeIfNull, fallbackUnion, customMetadata, isUnion: isUnion, wrapOptional: wrapOptional)}
+${carriesPresence ? _privateConstructor(className) : ''}${_factories(dataClass, className, includeIfNull, fallbackUnion, customMetadata, isUnion: isUnion, wrapOptional: wrapOptional)}
 ${_unionDefaultConstants(dataClass, className)}
-${_jsonFactories(className, dataClass.undiscriminatedUnionVariants, isUnion: isUnion, presenceFields: wrapOptional ? dataClass.parameters : null)}
+${_jsonFactories(className, dataClass.undiscriminatedUnionVariants, isUnion: isUnion, presenceFields: wrapOptional ? dataClass.parameters : null, partialUpdateClasses: partialUpdateClasses)}
 ${generateValidator ? dataClass.parameters.map(_validationString).nonNulls.join() : ''}${_fieldMetadataConsts(dataClass, compositeIdFunction)}}
 ${generateValidator ? _validateMethod(className, dataClass.parameters) : ''}$mergeExtension$patchExtension$base64ConverterClass''';
 }
@@ -626,6 +628,7 @@ String dartFreezedUnionFamilyTemplate(
           leaf,
           implementsClause: _implementsClause(leaf, family),
           isPartialUpdate: isPartialUpdate(leaf),
+          partialUpdateClasses: partialUpdateClasses,
           includeIfNull: includeIfNull,
           customMetadata: customMetadata,
           generateMergeMethod: generateMergeMethod,
@@ -894,6 +897,7 @@ String _leafClassChunk(
   UniversalComponentClass dataClass, {
   required String implementsClause,
   required bool isPartialUpdate,
+  required Set<String> partialUpdateClasses,
   required bool includeIfNull,
   required CustomMetadataConfig customMetadata,
   required bool generateMergeMethod,
@@ -901,14 +905,16 @@ String _leafClassChunk(
   required String? compositeIdFunction,
 }) {
   final className = dataClass.name.toPascal;
+  final carriesPresence =
+      isPartialUpdate && dataClass.parameters.any(_isWrappableOptionalField);
   final mergeExtension = generateMergeMethod
       ? _generateMergeExtension(className, dataClass.parameters)
       : '';
   return '''
-${descriptionComment(dataClass.description)}@Freezed()
+${descriptionComment(dataClass.description)}@Freezed(${carriesPresence ? _ownToJsonOption : ''})
 abstract class $className with _\$$className$implementsClause {
-${_factories(dataClass, className, includeIfNull, null, customMetadata, isUnion: false, wrapOptional: isPartialUpdate)}
-${_jsonFactories(className, null, isUnion: false, presenceFields: isPartialUpdate ? dataClass.parameters : null)}
+${carriesPresence ? _privateConstructor(className) : ''}${_factories(dataClass, className, includeIfNull, null, customMetadata, isUnion: false, wrapOptional: isPartialUpdate)}
+${_jsonFactories(className, null, isUnion: false, presenceFields: isPartialUpdate ? dataClass.parameters : null, partialUpdateClasses: partialUpdateClasses)}
 ${generateValidator ? dataClass.parameters.map(_validationString).nonNulls.join() : ''}${_fieldMetadataConsts(dataClass, compositeIdFunction)}}
 ${generateValidator ? _validateMethod(className, dataClass.parameters) : ''}$mergeExtension''';
 }
@@ -1771,11 +1777,84 @@ String _createFactoriesForUndiscriminatedUnion(
   return '';
 }
 
+/// Freezed's option to leave `toJson()` to the class. A presence-tracked request
+/// writes it by hand (see [_jsonFactories]): freezed's own would be
+/// json_serializable's output, which leaves out every `Optional` field.
+const _ownToJsonOption = 'toJson: false';
+
+/// The `toJson()` of a presence-tracked request: its plain fields (a union leaf's
+/// discriminator, a defaulted operation field, a required one), then the presence
+/// patch (`toNestedPatch()`): what is set, an explicit null for a clear, nothing for
+/// what is absent. `fromJson` is its inverse.
+///
+/// It is written out here, not delegated to json_serializable's generated function:
+/// freezed leaves that function out when told not to write `toJson()` itself (the
+/// option that lets this body be the one that runs), and it would have none of the
+/// `Optional` fields anyway. The plain fields use the same serializer rules as a
+/// nested value in a patch ([_patchSerializer]); a nullable one is left out when null.
+String _presenceToJson(
+  Set<UniversalType> parameters,
+  Set<String> partialUpdateClasses,
+) {
+  final entries = parameters
+      .where((p) => !_isWrappableOptionalField(p))
+      .map((p) {
+        final key = _wireKey(p);
+        final nullable = p.nullable || p.referencedNullable;
+        final value = _plainValueExpression(p, partialUpdateClasses, nullable);
+        return nullable
+            ? "    if (this.${p.name} != null) '$key': $value,"
+            : "    '$key': $value,";
+      })
+      .join('\n');
+  return 'Map<String, dynamic> toJson() => {\n'
+      '${entries.isEmpty ? '' : '$entries\n'}'
+      '    ...toNestedPatch(),\n'
+      '  };';
+}
+
+/// How a plain (not presence-tracked) field is written to JSON: a primitive as it
+/// is, a `DateTime` as its ISO string, anything else through [_patchSerializer],
+/// element by element for a collection. [nullable] says whether the field can be
+/// null: the accesses are null-aware only then, or the analyzer flags a dead `?.`.
+String _plainValueExpression(
+  UniversalType t,
+  Set<String> partialUpdateClasses,
+  bool nullable,
+) {
+  final access = 'this.${t.name}';
+  final value = nullable ? '$access!' : access;
+  final dartType = t.type.toDartType(format: t.format);
+  final collection = t.wrappingCollections.isEmpty
+      ? null
+      : t.wrappingCollections.last;
+  if (dartType == 'DateTime' && collection == null) {
+    return '$value.toIso8601String()';
+  }
+  if (isPrimitiveTypeName(dartType)) return value;
+  final serializer = _patchSerializer(dartType, partialUpdateClasses);
+  if (collection == null) return '$value.$serializer()';
+  final item = collection.itemIsNullable ? '?.' : '.';
+  if (collection.isMap) {
+    return '$value.map((key, value) => MapEntry(key, value$item$serializer()))';
+  }
+  return '$value.map((e) => e$item$serializer()).toList()';
+}
+
+/// The private constructor that lets the class body carry its own `toJson()`.
+///
+/// Freezed gives a class with no private constructor a concrete class that
+/// *implements* it, so a method body written in the abstract class is never
+/// inherited (the concrete class's `toJson()` wins, and was `{}` for a request).
+/// With `const X._();` the concrete class *extends* it and inherits the body.
+String _privateConstructor(String className) => '  const $className._();\n';
+
 String _jsonFactories(
   String className,
   Map<String, Set<UniversalType>>? undiscriminatedUnionVariants, {
   required bool isUnion,
   Set<UniversalType>? presenceFields,
+  Set<String> partialUpdateClasses = const {},
 }) {
   if (undiscriminatedUnionVariants case final unionVariants?
       when unionVariants.isNotEmpty) {
@@ -1783,10 +1862,19 @@ String _jsonFactories(
         '${_toJsonUndiscriminatedUnion(className, unionVariants)}';
   }
 
+  // A presence-tracked request (`x-partial-update`) holds its value fields as
+  // `Optional<T>`, which json_serializable cannot express (`includeToJson: false`),
+  // so the serializer's own output has none of them: a rename sent through a
+  // generated client was `{}`. See [_presenceToJson].
+  final carriesPresence =
+      presenceFields?.any(_isWrappableOptionalField) ?? false;
+
   // For discriminated unions, use stub - each variant implements toJson.
   // For regular classes, delegate to json_serializable-generated ToJson.
   final toJsonBody = isUnion
       ? 'Map<String, dynamic> toJson() => throw UnimplementedError();'
+      : carriesPresence
+      ? _presenceToJson(presenceFields!, partialUpdateClasses)
       : 'Map<String, dynamic> toJson() => _\$${className}ToJson(this as _$className);';
 
   final fromJson = presenceFields == null
@@ -2077,9 +2165,9 @@ String _jsonKey(
   // and cannot (de)serialize Optional<T> generically, so the field is fully
   // excluded from it (includeToJson/includeFromJson: false). The generated
   // `toPatch()` is the authoritative serializer for these fields (the client
-  // write-path patch); the freezed-generated `toJson()` carries only the
-  // operation (@Default) fields and is used solely for retrofit @Body
-  // compilation (that HTTP path is not wired). json_serializable skips these
+  // write-path patch); json_serializable's own output carries only the operation
+  // (@Default) fields, so the class's `toJson()` adds the presence patch to it
+  // (see [_jsonFactories]) and a retrofit @Body is complete. json_serializable skips these
   // fields on decode too; the generated `fromJson` adds them back with presence
   // tracking (a present key becomes `Optional`, an explicit null clears), making
   // it the inverse of `toNestedPatch()` — see [_presenceFromJsonFactory].

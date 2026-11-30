@@ -339,7 +339,12 @@ body means "leave it alone" and one sent as `null` means "clear it":
 
 Each optional field without a default becomes `Optional<T>?`: `null` leaves the
 field out, `Optional.clear()` clears it, and `Optional(v)` sets it. The class gets
-a sparse `toPatch()` and a `fromJson` that keeps that distinction. A union is a
+a sparse `toPatch()` and a `fromJson` that keeps that distinction, and its
+`toJson()` is the same patch (plus any field that has a default or is required),
+so a Retrofit `@Body()` carries what was set: `{"name": "x"}`, `{"tag": null}` for
+a clear, and nothing for a field left out. (The class has a private constructor
+and `@Freezed(toJson: false)`, so freezed does not write a `toJson()` of its own
+over this one: its would have none of the `Optional` fields.) A union is a
 partial update when all of its variants are marked; one whose variants are only
 partly marked fails generation.
 
