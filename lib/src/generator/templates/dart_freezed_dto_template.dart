@@ -220,6 +220,21 @@ String _immutableFieldsConst(UniversalComponentClass dataClass) =>
       doc: "JSON keys of this model's write-once (`@dbImmutable`) fields.",
     );
 
+/// A `static const Set<String> encryptedFields` naming the JSON keys of the fields
+/// the backend tagged `encrypted` (`(novus.options.v1.encrypted)`): fields the
+/// user-data scheme is to encrypt. The tag declares an intent and encrypts nothing.
+///
+/// Built exactly as [_immutableFieldsConst] is, and emitted under the same gate
+/// ([_fieldMetadataConsts]) and, like it, INCLUDING when empty: "this model has no
+/// encrypted field" is itself a fact, and an absent const would force consumers to
+/// tell it from "this generator predates the feature".
+String _encryptedFieldsConst(UniversalComponentClass dataClass) =>
+    _wireKeySetConst(
+      dataClass.parameters.where((p) => p.customMetadata['encrypted'] == true),
+      name: 'encryptedFields',
+      doc: "JSON keys of this model's `encrypted` fields.",
+    );
+
 /// The custom-metadata key the field-provenance taxonomy arrives under.
 ///
 /// Must match the `name:` of the consumer's `value_source` custom_metadata
@@ -322,7 +337,8 @@ String _valueSourceFieldConsts(Map<String, List<UniversalType>> byCategory) {
 }
 
 /// The field-metadata consts a model class carries at the end of its body: a key
-/// constant per field, the write-once flag set, then the value_source partition.
+/// constant per field, the write-once flag set, the encrypted flag set, then the
+/// value_source partition.
 ///
 /// ONE rule gates both: emit nothing unless EVERY parameter declares a
 /// `value_source`. The partition obviously needs that. `immutableFields` needs
@@ -351,6 +367,7 @@ String _fieldMetadataConsts(
   _assertNoKeyNameCollision(dataClass.name, dataClass.parameters);
   return '${_fieldKeyConsts(dataClass.parameters)}'
       '${_immutableFieldsConst(dataClass)}'
+      '${_encryptedFieldsConst(dataClass)}'
       '${_valueSourceFieldConsts(byCategory)}'
       '${_compositeIdFieldsConst(dataClass)}'
       '${_compositeIdMakeId(dataClass, compositeIdFunction)}';
@@ -1142,6 +1159,13 @@ String _unionFieldMetadataConsts(
       'JSON keys of the write-once (`@dbImmutable`) fields of every variant.',
       (leaf) => leaf.parameters.where(
         (parameter) => parameter.customMetadata['immutable'] == true,
+      ),
+    ),
+    unionOf(
+      'encryptedFields',
+      'JSON keys of the `encrypted` fields of every variant.',
+      (leaf) => leaf.parameters.where(
+        (parameter) => parameter.customMetadata['encrypted'] == true,
       ),
     ),
     for (final entry in _valueSourceConstNames.entries)
